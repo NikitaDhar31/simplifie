@@ -31,7 +31,7 @@ def _clean(text: str) -> str:
     return text.strip()
 
 
-def extract_text(data: bytes, max_file_mb: int = 10, max_pages: int = 15) -> ExtractionResult:
+def extract_text(data: bytes, max_file_mb: int = 25, max_pages: int = 60) -> ExtractionResult:
     if not data:
         raise PDFExtractionError("The file is empty.")
     if len(data) > max_file_mb * 1024 * 1024:
@@ -70,9 +70,7 @@ def extract_text(data: bytes, max_file_mb: int = 10, max_pages: int = 15) -> Ext
             "Try a PDF with selectable text."
         )
 
-    warnings = []
-    if page_count > 8:
-        warnings.append(f"This PDF has {page_count} pages - longer than the 4-5 pages this app is tuned for.")
+    warnings: List[str] = []
     return ExtractionResult(
         text=text,
         page_count=page_count,

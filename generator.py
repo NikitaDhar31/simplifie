@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import anthropic
 
@@ -109,6 +109,61 @@ def _usage(response: Any) -> Dict[str, int]:
     }
 
 
+def wrap_lesson_text(text: str, instruction: str) -> str:
+    """Put the PDF text inside tags so the model treats it as data, then add our instruction."""
+    return f"<lesson_text>\n{text}\n</lesson_text>\n\n{instruction}"
+
+
+def get_client(client: Optional[Any], api_key: Optional[str], settings: Settings) -> Any:
+    if client is not None:
+        return client
+    if not api_key:
+        raise MissingAPIKeyError(MISSING_KEY_MESSAGE)
+    return build_client(api_key, settings)
+
+
+def call_json(
+    client: Any,
+    settings: Settings,
+    system: str,
+    user: str,
+    schema: Dict[str, Any],
+    validate: Callable[[Any], Any],
+) -> Tuple[Dict[str, Any], Any, Dict[str, int]]:
+    """One API request that must return JSON matching `schema`.
+
+    Returns (raw_dict, validate(raw_dict), usage). Raises LessonGenerationError with a
+    friendly message for API errors, refusals, truncation and malformed replies."""
+    try:
+        response = client.messages.create(
+            model=settings.model,
+            max_tokens=settings.max_output_tokens,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            output_config={"effort": settings.effort, "format": {"type": "json_schema", "schema": schema}},
+        )
+    except anthropic.APIError as exc:
+        raise LessonGenerationError(explain_api_error(exc)) from None
+
+    stop = getattr(response, "stop_reason", None)
+    if stop == "refusal":
+        raise LessonGenerationError("The model declined to process this text. Try a different PDF.")
+    if stop == "max_tokens":
+        raise LessonGenerationError(
+            "The lesson was cut off because it hit the output limit. "
+            "Raise LEARN_MAX_OUTPUT_TOKENS in .env (this may cost more) or use a shorter PDF."
+        )
+    try:
+        data = parse_lesson_json(_extract_text(response))
+        validated = validate(data)
+    except LessonParseError as exc:
+        raise LessonGenerationError(
+            f"The model's reply could not be turned into a lesson ({exc}). "
+            "Try again; nothing was cached."
+        ) from None
+    return data, validated, _usage(response)
+
+
 def generate_lesson(
     text: str,
     settings: Settings,
@@ -117,13 +172,14 @@ def generate_lesson(
     cache: Optional[LessonCache] = None,
     use_cache: bool = True,
 ) -> GenerationResult:
+    """Short lessons: the whole text goes in ONE request."""
     text = (text or "").strip()
     if not text:
         raise LessonGenerationError("There is no text to build a lesson from.")
     if len(text) > settings.max_input_chars:
         raise InputTooLongError(
-            f"The text is {len(text):,} characters; the limit is {settings.max_input_chars:,} "
-            "(this protects your API credits). Use a shorter PDF or truncate the text."
+            f"The text is {len(text):,} characters; the single-request limit is {settings.max_input_chars:,}. "
+            "Longer lessons are split into sections automatically."
         )
 
     cache = cache if cache is not None else LessonCache(settings.cache_dir)
@@ -137,40 +193,11 @@ def generate_lesson(
             except (LessonParseError, KeyError, TypeError):
                 pass  # unusable cache entry: fall through and regenerate
 
-    if client is None:
-        if not api_key:
-            raise MissingAPIKeyError(MISSING_KEY_MESSAGE)
-        client = build_client(api_key, settings)
-
-    try:
-        response = client.messages.create(
-            model=settings.model,
-            max_tokens=settings.max_output_tokens,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": f"<lesson_text>\n{text}\n</lesson_text>\n\nBuild the lesson as JSON."}],
-            output_config={"effort": settings.effort, "format": {"type": "json_schema", "schema": LESSON_SCHEMA}},
-        )
-    except anthropic.APIError as exc:
-        raise LessonGenerationError(explain_api_error(exc)) from None
-
-    stop = getattr(response, "stop_reason", None)
-    if stop == "refusal":
-        raise LessonGenerationError("The model declined to process this text. Try a different PDF.")
-    if stop == "max_tokens":
-        raise LessonGenerationError(
-            "The lesson was cut off because it hit the output limit. "
-            "Raise LEARN_MAX_OUTPUT_TOKENS in .env (this may cost more) or use a shorter PDF."
-        )
-
-    try:
-        data = parse_lesson_json(_extract_text(response))
-        lesson = lesson_from_dict(data)
-    except LessonParseError as exc:
-        raise LessonGenerationError(
-            f"The model's reply could not be turned into a lesson ({exc}). "
-            "Try again; nothing was cached."
-        ) from None
-
-    usage = _usage(response)
+    client = get_client(client, api_key, settings)
+    data, lesson, usage = call_json(
+        client, settings, SYSTEM_PROMPT,
+        wrap_lesson_text(text, "Build the lesson as JSON."),
+        LESSON_SCHEMA, lesson_from_dict,
+    )
     cache.put(key, {"lesson": data, "usage": usage, "model": settings.model})
     return GenerationResult(lesson, False, usage)

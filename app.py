@@ -9,12 +9,8 @@ from __future__ import annotations
 import streamlit as st
 
 from config import get_api_key, load_settings
-from generator import (
-    MISSING_KEY_MESSAGE,
-    GenerationError,
-    generate_lesson,
-    limit_text,
-)
+from generator import MISSING_KEY_MESSAGE, GenerationError, limit_text
+from long_lesson import generate, plan_generation, usage_cost_usd
 from pdf_extractor import PDFExtractionError, extract_text
 from quiz import QuizSession
 
@@ -45,13 +41,14 @@ def reset_lesson_state():
 with st.sidebar:
     st.header("Settings")
     st.write(f"**Model:** `{settings.model}`")
-    st.write(f"**Max input:** {settings.max_input_chars:,} characters")
+    st.write(f"**One-request limit:** {settings.max_input_chars:,} characters")
+    st.write(f"**Longest PDF text:** {settings.max_total_chars:,} characters")
     st.write(f"**Max output:** {settings.max_output_tokens:,} tokens")
     st.write("**API key:** " + ("✅ configured" if api_key else "❌ not set"))
     st.caption("Change these in your .env file (see README). Results are cached on disk by content.")
 
 st.title("📘 Learn in Minutes")
-st.write("Upload a short PDF lesson and get a summary, simple explanations, a diagram, and a quiz.")
+st.write("Upload a PDF lesson and get a summary, simple explanations, a diagram, and a quiz. Long PDFs are split into sections automatically.")
 
 if not api_key:
     st.warning(MISSING_KEY_MESSAGE)
@@ -65,7 +62,7 @@ if not api_key:
         )
 
 # ---------------- upload + extraction ----------------
-uploaded = st.file_uploader("Upload a PDF lesson (about 4-5 pages)", type=["pdf"])
+uploaded = st.file_uploader("Upload a PDF lesson", type=["pdf"])
 
 if uploaded is None:
     if ss.file_hash is not None:
@@ -89,32 +86,59 @@ if ss.file_hash != extraction.file_hash:  # a different PDF: forget the previous
 st.success(f"Read {extraction.page_count} page(s), {extraction.char_count:,} characters - extracted locally.")
 for w in extraction.warnings:
     st.warning(w)
-with st.expander("Extracted text preview"):
-    st.text(extraction.text[:2000] + ("\n…" if extraction.char_count > 2000 else ""))
+with st.expander("Check the extracted text (this is exactly what Claude will receive)"):
+    st.caption(
+        "PDFs store text without real paragraphs or headings, so line breaks can look odd. "
+        "What matters: is the text readable? If it is empty or garbled, the lesson will be poor."
+    )
+    st.text_area("Extracted text", extraction.text, height=300, disabled=True, label_visibility="collapsed")
 
 # ---------------- generate ----------------
 text_to_send = extraction.text
-too_long = extraction.char_count > settings.max_input_chars
+too_long = extraction.char_count > settings.max_total_chars
 if too_long:
     st.warning(
-        f"The text has {extraction.char_count:,} characters; the limit is {settings.max_input_chars:,} "
+        f"The text has {extraction.char_count:,} characters; the limit is {settings.max_total_chars:,} "
         "to protect your credits."
     )
-    if st.checkbox(f"Use only the first {settings.max_input_chars:,} characters"):
-        text_to_send, _ = limit_text(extraction.text, settings.max_input_chars)
+    if st.checkbox(f"Use only the first {settings.max_total_chars:,} characters"):
+        text_to_send, _ = limit_text(extraction.text, settings.max_total_chars)
         too_long = False
 
-force = st.checkbox("Ignore saved result and regenerate (uses credits)", value=False)
-if st.button("Generate lesson", type="primary", disabled=too_long):
+plan = None
+if not too_long:
+    plan = plan_generation(text_to_send, settings)
+    if plan.mode == "sections":
+        st.info(
+            f"📚 This is a longer lesson. It will be split into **{plan.sections} sections** "
+            f"(one mini-lesson each) plus a final overview: **{plan.requests} requests** in total. "
+            f"Estimated input ≈ {plan.est_input_tokens:,} tokens. Worst-case cost at your configured "
+            f"prices ≈ **${plan.est_max_cost_usd:.3f}** (a ceiling - real cost is usually lower). "
+            "Sections that were already generated are reused for free."
+        )
+
+if plan is not None and plan.mode == "single":
+    st.caption(
+        f"Estimated before sending: ≈ {plan.est_input_tokens:,} input tokens, up to {plan.max_output_tokens:,} output tokens "
+        f"→ at most about ${plan.est_max_cost_usd:.3f} (usually less)."
+    )
+force = st.checkbox(
+    "Regenerate even if this PDF was already done (costs credits)",
+    value=False,
+    help="Normally, a PDF you already processed is loaded from a saved copy for free. Tick this only if you want a fresh result from Claude.",
+)
+button_label = "Generate lesson" if plan is None or plan.requests == 1 else f"Generate lesson ({plan.requests} requests)"
+if st.button(button_label, type="primary", disabled=too_long):
     ss.error = None
     progress = st.progress(0, text="Preparing the text…")
+
+    def on_progress(done: int, total: int, message: str) -> None:
+        progress.progress(min(100, int(100 * done / max(total, 1))), text=message)
+
     try:
-        progress.progress(25, text="Sending the text to Claude (this takes a few seconds)…")
-        ss.result = generate_lesson(text_to_send, settings, api_key=api_key, use_cache=not force)
-        progress.progress(90, text="Building your lesson…")
+        ss.result = generate(text_to_send, settings, api_key=api_key, use_cache=not force, progress=on_progress)
         ss.quiz = QuizSession(ss.result.lesson.quiz)
         ss.attempt = 0
-        progress.progress(100, text="Done!")
     except GenerationError as exc:
         ss.result, ss.quiz, ss.error = None, None, str(exc)
     finally:
@@ -131,7 +155,12 @@ lesson = result.lesson
 if result.from_cache:
     st.info("Loaded from your saved results - no API request was made.")
 elif result.usage:
-    st.caption(f"API usage: {result.usage.get('input_tokens', 0):,} input + {result.usage.get('output_tokens', 0):,} output tokens.")
+    cost = usage_cost_usd(result.usage, settings)
+    st.caption(
+        f"API usage: {result.usage.get('input_tokens', 0):,} input + {result.usage.get('output_tokens', 0):,} output tokens "
+        f"≈ **${cost:.4f}** (estimated at ${settings.price_in_per_mtok:g} / ${settings.price_out_per_mtok:g} per million tokens; "
+        "your Anthropic Console shows the exact charge)."
+    )
 for w in lesson.warnings:
     st.caption(f"ℹ️ {w}")
 
@@ -142,6 +171,11 @@ with tab_summary:
     st.subheader(lesson.title)
     st.markdown("### The big picture")
     st.write(lesson.big_picture)
+    if lesson.sections:
+        st.markdown("### Section by section")
+        for sec in lesson.sections:
+            with st.expander(sec.title):
+                st.write(sec.summary)
     st.markdown("### Key points")
     for kp in lesson.key_points:
         st.markdown(f"- **{kp.title}** - {kp.detail}")
@@ -151,15 +185,19 @@ with tab_summary:
 
 with tab_learn:
     st.markdown("### Explained simply")
+    current_section = None
     for c in lesson.concepts:
-        with st.expander(c.name, expanded=True):
+        if c.section and c.section != current_section:
+            current_section = c.section
+            st.markdown(f"#### {c.section}")
+        with st.expander(c.name, expanded=not lesson.sections):
             st.write(c.explanation)
             if c.analogy:
                 st.caption(f"💡 Analogy (not from the PDF): {c.analogy}")
     st.markdown("### Real-world examples")
     st.caption("These are illustrations written to help you understand - they are not quoted from the PDF.")
     for e in lesson.examples:
-        st.markdown(f"**{e.title}**")
+        st.markdown(f"**{e.title}**" + (f"  ·  _{e.section}_" if e.section else ""))
         st.write(e.scenario)
 
 

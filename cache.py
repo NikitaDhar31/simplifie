@@ -7,10 +7,10 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-PROMPT_VERSION = "1"  # bump when the prompt or schema changes so old results aren't reused
+PROMPT_VERSION = "2"  # bump when the prompt or schema changes so old results aren't reused
 
 
-def make_cache_key(text: str, model: str, max_output_tokens: int, effort: str) -> str:
+def make_cache_key(text: str, model: str, max_output_tokens: int, effort: str, kind: str = "lesson") -> str:
     payload = json.dumps(
         {
             "text": hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -18,6 +18,7 @@ def make_cache_key(text: str, model: str, max_output_tokens: int, effort: str) -
             "max_output_tokens": max_output_tokens,
             "effort": effort,
             "prompt_version": PROMPT_VERSION,
+            "kind": kind,  # "lesson" | "section" | "overview" | "long"
         },
         sort_keys=True,
     )

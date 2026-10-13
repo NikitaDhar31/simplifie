@@ -10,7 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-QUIZ_LENGTH = 5
+QUIZ_LENGTH = 5      # minimum / size of a single-request quiz
+MAX_QUIZ = 10        # cap for long (sectioned) lessons
 
 
 class LessonParseError(ValueError):
@@ -28,12 +29,14 @@ class Concept:
     name: str
     explanation: str
     analogy: str  # empty string when none
+    section: str = ""  # section title for long lessons
 
 
 @dataclass
 class Example:
     title: str
     scenario: str
+    section: str = ""
 
 
 @dataclass
@@ -57,6 +60,12 @@ class Diagram:
 
 
 @dataclass
+class SectionSummary:
+    title: str
+    summary: str
+
+
+@dataclass
 class Lesson:
     title: str
     big_picture: str
@@ -67,6 +76,7 @@ class Lesson:
     quiz: List[QuizQuestion]
     diagram: Optional[Diagram] = None
     warnings: List[str] = field(default_factory=list)
+    sections: List[SectionSummary] = field(default_factory=list)
 
 
 def _s(schema_type="string"):
@@ -96,6 +106,33 @@ LESSON_SCHEMA: Dict[str, Any] = _obj(
     diagram=_obj(title=_s(), steps=dict(type="array", items=_obj(label=_s(), explanation=_s()))),
 )
 
+_KEY_POINT = _obj(title=_s(), detail=_s())
+_CONCEPT = _obj(name=_s(), explanation=_s(), analogy=_s())
+_EXAMPLE = _obj(title=_s(), scenario=_s())
+_QUIZ_Q = _obj(
+    question=_s(),
+    options=dict(type="array", items=_s()),
+    correct_index=_s("integer"),
+    explanation=_s(),
+)
+
+# Long PDFs: one SECTION_SCHEMA reply per section, then one OVERVIEW_SCHEMA reply.
+SECTION_SCHEMA: Dict[str, Any] = _obj(
+    section_title=_s(),
+    summary=_s(),
+    key_points=dict(type="array", items=_KEY_POINT),
+    concepts=dict(type="array", items=_CONCEPT),
+    examples=dict(type="array", items=_EXAMPLE),
+    quiz=dict(type="array", items=_QUIZ_Q),
+)
+OVERVIEW_SCHEMA: Dict[str, Any] = _obj(
+    title=_s(),
+    big_picture=_s(),
+    key_points=dict(type="array", items=_KEY_POINT),
+    recap=dict(type="array", items=_s()),
+    diagram=_obj(title=_s(), steps=dict(type="array", items=_obj(label=_s(), explanation=_s()))),
+)
+
 
 # ---------- validation helpers ----------
 def _text(d: Any, key: str, where: str, allow_empty: bool = False) -> str:
@@ -105,6 +142,11 @@ def _text(d: Any, key: str, where: str, allow_empty: bool = False) -> str:
     if not value and not allow_empty:
         raise LessonParseError(f"'{where}.{key}' is empty.")
     return value
+
+
+def _opt(d: Any, key: str) -> str:
+    value = d.get(key) if isinstance(d, dict) else None
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _list(d: Any, key: str, where: str, minimum: int = 1) -> list:
@@ -140,8 +182,7 @@ def lesson_from_dict(data: Any) -> Lesson:
         raise LessonParseError("The reply was not a JSON object.")
     quiz = [_quiz_question(q, i) for i, q in enumerate(_list(data, "quiz", "lesson", QUIZ_LENGTH))]
     warnings = []
-    if len(quiz) > QUIZ_LENGTH:
-        quiz = quiz[:QUIZ_LENGTH]
+    quiz = quiz[:MAX_QUIZ]
     diagram = _diagram(data.get("diagram"))
     if diagram is None:
         warnings.append("No step-by-step diagram could be built for this lesson.")
@@ -154,18 +195,55 @@ def lesson_from_dict(data: Any) -> Lesson:
         ],
         concepts=[
             Concept(_text(c, "name", "concepts"), _text(c, "explanation", "concepts"),
-                    _text(c, "analogy", "concepts", allow_empty=True))
+                    _text(c, "analogy", "concepts", allow_empty=True), _opt(c, "section"))
             for c in _list(data, "concepts", "lesson")
         ],
         examples=[
-            Example(_text(e, "title", "examples"), _text(e, "scenario", "examples"))
+            Example(_text(e, "title", "examples"), _text(e, "scenario", "examples"), _opt(e, "section"))
             for e in _list(data, "examples", "lesson")
         ],
         recap=[str(r).strip() for r in _list(data, "recap", "lesson") if str(r).strip()],
         quiz=quiz,
         diagram=diagram,
         warnings=warnings,
+        sections=_sections(data.get("sections")),
     )
+
+
+def _sections(raw: Any) -> List[SectionSummary]:
+    """Optional list of {title, summary}; anything malformed is ignored, not fatal."""
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        title, summary = _opt(item, "title"), _opt(item, "summary")
+        if title and summary:
+            out.append(SectionSummary(title, summary))
+    return out
+
+
+def validate_section(data: Any) -> Dict[str, Any]:
+    """Check one section reply (long-PDF mode) and return it unchanged if valid."""
+    where = "section"
+    _text(data, "section_title", where)
+    _text(data, "summary", where)
+    for k in _list(data, "key_points", where):
+        _text(k, "title", "key_points"), _text(k, "detail", "key_points")
+    for c in _list(data, "concepts", where):
+        _text(c, "name", "concepts"), _text(c, "explanation", "concepts"), _text(c, "analogy", "concepts", allow_empty=True)
+    for e in _list(data, "examples", where):
+        _text(e, "title", "examples"), _text(e, "scenario", "examples")
+    for i, q in enumerate(_list(data, "quiz", where, 2)):
+        _quiz_question(q, i)
+    return data
+
+
+def validate_overview(data: Any) -> Dict[str, Any]:
+    """Check the final overview reply (long-PDF mode). The diagram stays optional."""
+    _text(data, "title", "overview", allow_empty=True)
+    _text(data, "big_picture", "overview")
+    for k in _list(data, "key_points", "overview"):
+        _text(k, "title", "key_points"), _text(k, "detail", "key_points")
+    _list(data, "recap", "overview")
+    return data
 
 
 def parse_lesson_json(raw: str) -> Dict[str, Any]:

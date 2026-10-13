@@ -18,11 +18,15 @@ PLACEHOLDER_KEYS = {"", "your-api-key-here", "your_api_key_here", "sk-ant-..."}
 @dataclass(frozen=True)
 class Settings:
     model: str = "claude-haiku-5-5"
-    max_input_chars: int = 24_000      # ~6k tokens; a 4-5 page lesson is usually 6k-12k chars
+    max_input_chars: int = 24_000      # up to this: ONE request. Longer: split into sections
+    section_chars: int = 16_000        # target size of each section in long mode
+    max_total_chars: int = 150_000     # absolute ceiling (~50-60 pages); protects your credits
     max_output_tokens: int = 8_000     # hard ceiling on the reply (thinking + JSON)
     effort: str = "low"                # low | medium | high - how much the model "thinks"
-    max_file_mb: int = 10
-    max_pages: int = 15
+    max_file_mb: int = 25
+    max_pages: int = 60
+    price_in_per_mtok: float = 0.10    # $ per million input tokens - used for the estimate only
+    price_out_per_mtok: float = 0.50   # $ per million output tokens - check Anthropic's pricing page
     timeout_seconds: float = 90.0
     cache_dir: Path = PROJECT_ROOT / ".cache"
 
@@ -31,6 +35,14 @@ def _int(env: Mapping[str, str], name: str, default: int) -> int:
     try:
         value = int(env.get(name, default))
         return value if value > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _float(env: Mapping[str, str], name: str, default: float) -> float:
+    try:
+        value = float(env.get(name, default))
+        return value if value >= 0 else default
     except (TypeError, ValueError):
         return default
 
@@ -52,10 +64,14 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
     return Settings(
         model=env.get("LEARN_MODEL", d.model).strip() or d.model,
         max_input_chars=_int(env, "LEARN_MAX_INPUT_CHARS", d.max_input_chars),
+        section_chars=_int(env, "LEARN_SECTION_CHARS", d.section_chars),
+        max_total_chars=_int(env, "LEARN_MAX_TOTAL_CHARS", d.max_total_chars),
         max_output_tokens=_int(env, "LEARN_MAX_OUTPUT_TOKENS", d.max_output_tokens),
         effort=effort,
         max_file_mb=_int(env, "LEARN_MAX_FILE_MB", d.max_file_mb),
         max_pages=_int(env, "LEARN_MAX_PAGES", d.max_pages),
+        price_in_per_mtok=_float(env, "LEARN_PRICE_IN_PER_MTOK", d.price_in_per_mtok),
+        price_out_per_mtok=_float(env, "LEARN_PRICE_OUT_PER_MTOK", d.price_out_per_mtok),
         cache_dir=Path(env["LEARN_CACHE_DIR"]) if env.get("LEARN_CACHE_DIR") else d.cache_dir,
     )
 

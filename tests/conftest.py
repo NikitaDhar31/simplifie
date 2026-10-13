@@ -83,4 +83,4 @@ class FakeClient:
         self.kwargs = kwargs
         if self._error:
             raise self._error
-        return self._response
+        return self._response(kwargs) if callable(self._response) else self._response
