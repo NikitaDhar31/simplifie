@@ -1,0 +1,3 @@
+[client]
+# "minimal" hides the Deploy button and the developer menu. Use "auto" to bring them back.
+toolbarMode = "minimal"
