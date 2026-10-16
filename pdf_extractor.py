@@ -22,6 +22,7 @@ class ExtractionResult:
     char_count: int
     file_hash: str
     warnings: List[str] = field(default_factory=list)
+    pages: List[str] = field(default_factory=list)  # cleaned text of each page (index 0 = page 1)
 
 
 def _clean(text: str) -> str:
@@ -77,4 +78,5 @@ def extract_text(data: bytes, max_file_mb: int = 25, max_pages: int = 60) -> Ext
         char_count=len(text),
         file_hash=hashlib.sha256(data).hexdigest(),
         warnings=warnings,
+        pages=[_clean(p) for p in pages],
     )
