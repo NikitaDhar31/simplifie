@@ -211,23 +211,28 @@ def _dot(diagram, selected: int) -> str:
     return "\n".join(lines) + "\n}"
 
 
+@st.fragment
+def _visual_stepper(d) -> None:
+    ss.setdefault("step", 0)
+    ss.step = min(ss.step, len(d.steps) - 1)
+    st.graphviz_chart(_dot(d, ss.step), width="stretch")
+    st.radio(
+        "Select a stage",
+        range(len(d.steps)),
+        format_func=lambda i: f"{i + 1}. {d.steps[i].label}",
+        key="step",
+        horizontal=True,
+    )
+    st.info(d.steps[ss.step].explanation)
+
+
 with tab_visual:
     d = lesson.diagram
     if d is None:
         st.info("No step-by-step diagram was produced for this lesson.")
     else:
         st.markdown(f"### {d.title}")
-        ss.setdefault("step", 0)
-        ss.step = min(ss.step, len(d.steps) - 1)
-        st.graphviz_chart(_dot(d, ss.step), use_container_width=True)
-        st.radio(
-            "Select a stage",
-            range(len(d.steps)),
-            format_func=lambda i: f"{i + 1}. {d.steps[i].label}",
-            key="step",
-            horizontal=True,
-        )
-        st.info(d.steps[ss.step].explanation)
+        _visual_stepper(d)
 
 with tab_quiz:
     quiz: QuizSession = ss.quiz
