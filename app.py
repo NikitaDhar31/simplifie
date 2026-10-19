@@ -17,6 +17,7 @@ from config import get_api_key, load_settings
 from generator import MISSING_KEY_MESSAGE, GenerationError, limit_text
 from long_lesson import generate, plan_generation, usage_cost_usd
 from pdf_extractor import PDFExtractionError, extract_text
+from notes_pdf import TITLES, available_sections, build_notes_pdf, notes_filename
 from quiz import QuizSession
 from source_map import (
     INFERRED,
@@ -326,6 +327,35 @@ for w in lesson.warnings if lesson else []:
 
 NO_LESSON = "The lesson isn't ready yet. Click **Generate lesson & Source Map** above."
 
+# ---------------- PDF export (built locally, only when a button is clicked - no API request) ----------------
+smap_for_export = sm_result.source_map if sm_result else None
+exportable = available_sections(lesson, smap_for_export)
+
+
+def _export_button(section, label: str, **kwargs) -> None:
+    st.download_button(
+        label,
+        data=lambda: build_notes_pdf(section, source_name=uploaded.name, lesson=lesson, smap=smap_for_export),
+        file_name=notes_filename(uploaded.name, section),
+        mime="application/pdf",
+        on_click="ignore",  # downloading must not rerun the app or reset the quiz
+        key=f"export_{section or 'all'}",
+        icon=":material/download:",
+        **kwargs,
+    )
+
+
+if exportable:
+    _export_button(None, "Download full study notes (PDF)",
+                   help="Every tab below in one PDF, with the PDF's name and today's date on each page.")
+
+
+def _tab_export(section: str, help: str | None = None) -> None:
+    if section in exportable:
+        st.divider()
+        _export_button(section, f"Download {TITLES[section]} as PDF", help=help)
+
+
 # ---------------- tabs ----------------
 tab_summary, tab_learn, tab_map, tab_visual, tab_quiz = st.tabs(["Summary", "Learn", "Source Map", "Visualise", "Quiz"])
 
@@ -347,6 +377,7 @@ with tab_summary:
         st.markdown("### Remember this")
         for r in lesson.recap:
             st.markdown(f"- {r}")
+    _tab_export("summary")
 
 with tab_learn:
     if lesson is None:
@@ -371,6 +402,7 @@ with tab_learn:
         for e in lesson.examples:
             st.markdown(f"**{e.title}**" + (f"  ·  _{e.section}_" if e.section else ""))
             st.write(e.scenario)
+    _tab_export("learn")
 
 with tab_map:
     st.caption("The main topics and key concepts of this PDF, each linked to the page and passage it comes from, "
@@ -384,6 +416,7 @@ with tab_map:
         st.info("No readable text was found to build a Source Map from.")
     else:
         st.info("The Source Map isn't ready yet. Click **Generate lesson & Source Map** above.")
+    _tab_export("source_map")
 
 
 def _dot(diagram, selected: int) -> str:
@@ -419,6 +452,7 @@ with tab_visual:
     else:
         st.markdown(f"### {lesson.diagram.title}")
         _visual_stepper(lesson.diagram)
+    _tab_export("visualise")
 
 with tab_quiz:
     quiz: QuizSession = ss.quiz
@@ -451,3 +485,4 @@ with tab_quiz:
             if st.button("Next question" if quiz.index + 1 < quiz.total else "See my result"):
                 quiz.next()
                 st.rerun()
+    _tab_export("quiz", help="Questions first; the answer key is on a separate last page.")
