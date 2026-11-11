@@ -40,6 +40,16 @@ class LessonGenerationError(GenerationError):
     pass
 
 
+class RefusalError(LessonGenerationError):
+    """Claude's safety checks declined the text (stop_reason "refusal")."""
+
+
+REFUSAL_MESSAGE = (
+    "Claude's safety filter declined this text. This can happen with security material that quotes "
+    "attack examples (for example prompt injections). Try again, or use a PDF without that part."
+)
+
+
 @dataclass
 class GenerationResult:
     lesson: Lesson
@@ -147,7 +157,7 @@ def call_json(
 
     stop = getattr(response, "stop_reason", None)
     if stop == "refusal":
-        raise LessonGenerationError("The model declined to process this text. Try a different PDF.")
+        raise RefusalError(REFUSAL_MESSAGE)
     if stop == "max_tokens":
         raise LessonGenerationError(
             "The lesson was cut off because it hit the output limit. "

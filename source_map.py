@@ -143,6 +143,8 @@ def build_passages(pages: Sequence[str], max_chars: int) -> Tuple[List[Passage],
     no_text: List[int] = []
     used = 0
     for page_no, text in enumerate(pages, 1):
+        if text is None:  # a page the user did not select (chapter mode): not read, so not reported
+            continue
         if len((text or "").strip()) < MIN_PAGE_CHARS:
             no_text.append(page_no)
             continue

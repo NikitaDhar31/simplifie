@@ -25,6 +25,7 @@ class Settings:
     effort: str = "low"                # low | medium | high - how much the model "thinks"
     max_file_mb: int = 25
     max_pages: int = 60
+    max_book_pages: int = 1_500        # books are read chapter by chapter, so only the chosen pages count
     price_in_per_mtok: float = 0.10    # $ per million input tokens - used for the estimate only
     price_out_per_mtok: float = 0.50   # $ per million output tokens - check Anthropic's pricing page
     timeout_seconds: float = 90.0
@@ -70,6 +71,7 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         effort=effort,
         max_file_mb=_int(env, "LEARN_MAX_FILE_MB", d.max_file_mb),
         max_pages=_int(env, "LEARN_MAX_PAGES", d.max_pages),
+        max_book_pages=_int(env, "LEARN_MAX_BOOK_PAGES", d.max_book_pages),
         price_in_per_mtok=_float(env, "LEARN_PRICE_IN_PER_MTOK", d.price_in_per_mtok),
         price_out_per_mtok=_float(env, "LEARN_PRICE_OUT_PER_MTOK", d.price_out_per_mtok),
         cache_dir=Path(env["LEARN_CACHE_DIR"]) if env.get("LEARN_CACHE_DIR") else d.cache_dir,

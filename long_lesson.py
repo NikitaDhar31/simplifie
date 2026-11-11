@@ -20,13 +20,15 @@ from generator import (
     GenerationResult,
     InputTooLongError,
     LessonGenerationError,
+    REFUSAL_MESSAGE,
+    RefusalError,
     call_json,
     generate_lesson,
     get_client,
     wrap_lesson_text,
 )
 from lesson import (
-    MAX_QUIZ,
+    QUIZ_POOL_MAX,
     OVERVIEW_SCHEMA,
     SECTION_SCHEMA,
     LessonParseError,
@@ -35,6 +37,7 @@ from lesson import (
     validate_section,
 )
 
+LONG_KIND = "long2"  # cache kind of a merged long lesson; "long" entries kept only 10 questions
 CHARS_PER_TOKEN = 3.0        # deliberately pessimistic, so estimates err on the high side
 PROMPT_OVERHEAD_TOKENS = 700  # system prompt + schema per request
 Progress = Callable[[int, int, str], None]
@@ -101,7 +104,8 @@ def split_into_sections(text: str, section_chars: int) -> List[str]:
     if current:
         chunks.append(current)
     if len(chunks) > 1 and len(chunks[-1]) < section_chars * 0.25:  # avoid a tiny last section
-        chunks[-2] = f"{chunks[-2]}\n\n{chunks.pop()}"
+        last = chunks.pop()  # pop first: "chunks[-2] = ... chunks.pop()" would overwrite the wrong section
+        chunks[-1] = f"{chunks[-1]}\n\n{last}"
     return chunks
 
 
@@ -154,13 +158,11 @@ def _digest(sections: List[Dict[str, Any]]) -> str:
 
 
 def _pick_quiz(sections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Spread at most MAX_QUIZ questions evenly across the sections, in section order."""
-    n = len(sections)
-    if n > MAX_QUIZ:
-        chosen = sorted({round(i * (n - 1) / (MAX_QUIZ - 1)) for i in range(MAX_QUIZ)})
-        return [sections[i]["quiz"][0] for i in chosen]
-    per = max(1, min(3, MAX_QUIZ // n))
-    return [q for s in sections for q in s["quiz"][:per]]
+    """Keep EVERY section question (they are already paid for), ordered round-robin: every section's first
+    question, then every section's second... so showing only the first N still covers the whole lesson."""
+    rounds = max((len(s["quiz"]) for s in sections), default=0)
+    pool = [s["quiz"][i] for i in range(rounds) for s in sections if i < len(s["quiz"])]
+    return pool[:QUIZ_POOL_MAX]
 
 
 def _merge(sections: List[Dict[str, Any]], overview: Dict[str, Any]) -> Dict[str, Any]:
@@ -206,7 +208,7 @@ def generate(
     cache = cache if cache is not None else LessonCache(settings.cache_dir)
     args = (settings.model, settings.max_output_tokens, settings.effort)
 
-    long_key = make_cache_key(text, *args, kind="long")
+    long_key = make_cache_key(text, *args, kind=LONG_KIND)
     if use_cache:
         entry = cache.get(long_key)
         if entry:
@@ -225,35 +227,59 @@ def generate(
         live["client"] = get_client(live["client"], api_key, settings)
         return live["client"]
 
-    sections: List[Dict[str, Any]] = []
-    for i, chunk in enumerate(chunks, 1):
-        report(i - 1, total_steps, f"Section {i} of {len(chunks)}…")
-        key = make_cache_key(chunk, *args, kind="section")
+    def make_section(text: str, i: int, label: str) -> Dict[str, Any]:
+        """One section from the cache or one request. RefusalError is passed on untouched."""
+        nonlocal requests_made
+        key = make_cache_key(text, *args, kind="section")
         entry = cache.get(key) if use_cache else None
-        data = None
         if entry:
             try:
-                data = validate_section(entry["section"])
+                return validate_section(entry["section"])
             except (LessonParseError, KeyError, TypeError):
-                data = None
-        if data is None:
-            api = llm()  # raises MissingAPIKeyError (unchanged message) if there is no key
+                pass
+        api = llm()  # raises MissingAPIKeyError (unchanged message) if there is no key
+        try:
+            data, _, used = call_json(
+                api, settings, SECTION_SYSTEM,
+                wrap_lesson_text(text, f"This is section {i} of {len(chunks)}. Build the mini-lesson as JSON."),
+                SECTION_SCHEMA, validate_section,
+            )
+        except RefusalError:
+            raise
+        except GenerationError as exc:
+            raise type(exc)(
+                f"{label} failed: {exc} "
+                f"The {i - 1} finished section(s) are saved - click Generate again to continue "
+                "without paying for them again."
+            ) from None
+        requests_made += 1
+        _add(usage, used)
+        cache.put(key, {"section": data, "usage": used})
+        return data
+
+    sections: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    for i, chunk in enumerate(chunks, 1):
+        label = f"Section {i} of {len(chunks)}"
+        report(i - 1, total_steps, f"{label}…")
+        try:
+            sections.append(make_section(chunk, i, label))
+            continue
+        except RefusalError:
+            pass
+        # Claude's safety filter declined this section. Often only a small part (e.g. a quoted attack
+        # example) triggers it, so try the two halves on their own and skip only what is still declined.
+        halves = split_into_sections(chunk, len(chunk) // 2 + 1)
+        for j, half in enumerate(halves, 1):
+            part = f"{label}, part {j} of {len(halves)}"
+            report(i - 1, total_steps, f"{part} (retrying a declined section)…")
             try:
-                data, _, used = call_json(
-                    api, settings, SECTION_SYSTEM,
-                    wrap_lesson_text(chunk, f"This is section {i} of {len(chunks)}. Build the mini-lesson as JSON."),
-                    SECTION_SCHEMA, validate_section,
-                )
-            except GenerationError as exc:
-                raise type(exc)(
-                    f"Section {i} of {len(chunks)} failed: {exc} "
-                    f"The {i - 1} finished section(s) are saved - click Generate again to continue "
-                    "without paying for them again."
-                ) from None
-            requests_made += 1
-            _add(usage, used)
-            cache.put(key, {"section": data, "usage": used})
-        sections.append(data)
+                sections.append(make_section(half, i, part))
+            except RefusalError:
+                skipped.append(part)
+
+    if not sections:
+        raise RefusalError(f"Every section was declined. {REFUSAL_MESSAGE}")
 
     report(len(chunks), total_steps, "Building the overview…")
     digest = _digest(sections)
@@ -283,10 +309,17 @@ def generate(
         cache.put(ov_key, {"overview": overview, "usage": used})
 
     merged = _merge(sections, overview)
+    if skipped:
+        merged["warnings"] = [
+            f"Part of the PDF is missing from this lesson: Claude's safety filter declined {', '.join(skipped)}. "
+            "This can happen with security material that quotes attack examples. Click Generate again to retry "
+            "only the missing part(s); everything else is saved."
+        ]
     try:
         lesson = lesson_from_dict(merged)
     except LessonParseError as exc:
         raise LessonGenerationError(f"The sections could not be combined into a lesson ({exc}).") from None
-    cache.put(long_key, {"lesson": merged, "usage": usage, "model": settings.model})
+    if not skipped:  # an incomplete lesson is not saved as finished, so Generate retries the missing parts
+        cache.put(long_key, {"lesson": merged, "usage": usage, "model": settings.model})
     report(total_steps, total_steps, "Done")
     return GenerationResult(lesson, requests_made == 0, usage)

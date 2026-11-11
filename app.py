@@ -13,11 +13,19 @@ from concurrent.futures import ThreadPoolExecutor
 
 import streamlit as st
 
+import hashlib
+from dataclasses import replace
+
+from book_lesson import BookUnit, chapter_done, generate_book, lesson_done, map_done
+from chapters import (BOOKMARKS, CONTENTS, HEADINGS, Chapter, chapters_from_rows, detect_book, estimate_cost, extract_chapters,
+                      read_chapter)
 from config import get_api_key, load_settings
 from generator import MISSING_KEY_MESSAGE, GenerationError, limit_text
 from long_lesson import generate, plan_generation, usage_cost_usd
 from pdf_extractor import PDFExtractionError, extract_text
 from notes_pdf import TITLES, available_sections, build_notes_pdf, notes_filename
+from lesson import MAX_QUIZ
+from more_quiz import estimate_more_quiz, generate_more_questions, how_many
 from quiz import QuizSession
 from source_map import (
     INFERRED,
@@ -53,9 +61,146 @@ def reset_lesson_state():
         del ss[k]
 
 
+def start_quiz(lesson, n=None):
+    """A fresh quiz on the first n questions of the lesson (default: MAX_QUIZ). The questions are ordered so the
+    first n cover the whole lesson."""
+    ss.quiz = QuizSession(lesson.quiz[: min(len(lesson.quiz), MAX_QUIZ if n is None else n)])
+    ss.attempt += 1
+    for k in [k for k in ss if k.startswith("q_")]:
+        del ss[k]
+
+
 def reset_source_map_state():
     ss.source_map, ss.sm_error, ss.sm_cache_checked = None, None, False
     ss.pop("sm_node", None)
+
+
+# ---------------- books: chapter-wise or lesson-wise ----------------
+@st.cache_data(show_spinner=False, max_entries=256)
+def _read_chapter(_data: bytes, h: str, start: int, end: int):
+    """(text, pages) of one chapter, read once per session. `h` identifies the PDF for the cache."""
+    return read_chapter(_data, Chapter("", start, end), settings)
+
+
+@st.cache_data(show_spinner="Reading the book's chapters…", max_entries=4)
+def _detect_book(_data: bytes, h: str):
+    """Scanning a whole book takes seconds, and Streamlit re-runs this script on every click: do it once."""
+    return detect_book(_data, settings)
+
+
+@st.cache_data(show_spinner="Reading the chosen chapters…", max_entries=16)
+def _extract_chapters(_data: bytes, h: str, ranges: tuple):
+    return extract_chapters(_data, [Chapter("", a, b) for a, b in ranges], settings)
+
+
+def _book_unit(data: bytes, h: str, ch: Chapter) -> BookUnit:
+    text, pages = _read_chapter(data, h, ch.start, ch.end)
+    return BookUnit(ch, text, pages)
+
+
+def book_picker(data: bytes, book):
+    """Ask 'chapter-wise or lesson-wise?'. Chapters that were already made are listed as locked (they cost
+    nothing and are always part of the lesson); the rest get tick boxes. Returns
+    (extraction, units, (new requests, worst-case $)); units is None for 'Whole document'.
+    Stops the script until there is at least one chapter."""
+    import pandas as pd
+
+    h = hashlib.sha1(data).hexdigest()[:10]
+    source = {BOOKMARKS: "bookmarks", CONTENTS: "printed Table of Contents", HEADINGS: "“Chapter N” headings"}.get(book.method)
+    st.info(f"📖 This looks like a book ({book.page_count} pages). "
+            + (f"Its chapters were found from the PDF's {source}." if source else
+               "No bookmarks, contents page or chapter headings could be found, so it is split into blocks of pages "
+               "(blank leading pages skipped) - rename or change them below, e.g. to start after the preface."))
+    modes = ["Chapter-wise"] + (["Lesson-wise"] if book.lessons else [])
+    if book.page_count <= settings.max_pages:
+        modes.append("Whole document")
+    mode = st.radio("How do you want your notes?", modes, horizontal=True, key=f"book_mode_{h}",
+                    help="Chapters are the main parts of the book; lessons are the sub-headings inside each chapter.")
+    if mode == "Whole document":
+        return extract_text(data, settings.max_file_mb, settings.max_pages), None, (0, 0.0)
+
+    detected = book.chapters if mode == "Chapter-wise" else book.lessons
+    with st.spinner("Checking which chapters are already made…"):
+        all_units = [_book_unit(data, h, c) for c in detected]
+        made = [u for u in all_units if chapter_done(u, settings)]
+    made_ids = {(u.chapter.start, u.chapter.end) for u in made}
+    todo = [u.chapter for u in all_units if (u.chapter.start, u.chapter.end) not in made_ids]
+
+    sig = "-".join(f"{s}.{e}" for s, e in sorted(made_ids))  # a new set of made chapters = a fresh table
+    included = made
+    if made:
+        st.markdown("**Already made** - free. Untick *Show* to leave a chapter out of the lesson; it stays saved.")
+        shown = st.data_editor(
+            pd.DataFrame([{"Show": True, "Title": u.chapter.title, "Pages": f"{u.chapter.start}–{u.chapter.end}",
+                           "Made": "✅"} for u in made]),
+            key=f"book_show_{h}_{mode}_{sig}", hide_index=True, width="stretch", num_rows="fixed",
+            disabled=["Title", "Pages", "Made"],  # only 'Show' can change: a made chapter can never be re-run here
+            column_config={"Show": st.column_config.CheckboxColumn("Show", default=True)},
+        )
+        included = [u for u, row in zip(made, shown.to_dict("records")) if row["Show"] is True]
+
+    base_key, edit_key = f"book_rows_{h}_{mode}_{sig}", f"book_edit_{h}_{mode}_{sig}"
+    if base_key not in ss:
+        ss[base_key] = pd.DataFrame([{"Notes": False, "Title": c.title, "From page": c.start, "To page": c.end}
+                                     for c in todo], columns=["Notes", "Title", "From page", "To page"])
+    left, right, _ = st.columns([1, 1, 4])
+    for col, label, value in ((left, "Select all", True), (right, "Clear", False)):
+        if col.button(label, key=f"{label}_{base_key}"):
+            ss[base_key] = ss[base_key].assign(Notes=value)
+            ss.pop(edit_key, None)
+            st.rerun()
+    edited = st.data_editor(
+        ss[base_key], key=edit_key, num_rows="dynamic", hide_index=True, width="stretch",
+        column_config={
+            "Notes": st.column_config.CheckboxColumn("Make notes", default=False),
+            "Title": st.column_config.TextColumn("Title", required=True),
+            "From page": st.column_config.NumberColumn("From page", min_value=1, max_value=book.page_count, step=1),
+            "To page": st.column_config.NumberColumn("To page", min_value=1, max_value=book.page_count, step=1),
+        },
+    )
+    st.caption("Tick the chapters you want. You can fix a title or a page range, delete a row, or add one at the "
+               "bottom - useful when the PDF has no bookmarks.")
+    ticked = [{"title": r["Title"], "start": r["From page"], "end": r["To page"]}
+              for r in edited.to_dict("records") if r.get("Notes") is True or str(r.get("Notes")) == "True"]
+    new_chapters, problems = chapters_from_rows(ticked, book.page_count)
+    for p in problems:
+        st.error(p)
+    if problems or not (new_chapters or included):
+        if not problems:
+            st.info("Show or tick at least one chapter to continue. Only the ticked chapters are read and sent to Claude.")
+        st.stop()
+
+    new_units = [_book_unit(data, h, c) for c in new_chapters if (c.start, c.end) not in made_ids]
+    too_big = [u for u in new_units if len(u.text) > settings.max_total_chars]
+    for u in too_big:
+        st.error(f"“{u.chapter.title}” has {len(u.text):,} characters; the limit for one chapter is "
+                 f"{settings.max_total_chars:,}. Split it into smaller parts in the list above.")
+    if too_big:
+        st.stop()
+
+    rows, requests_total, cost_total = [], 0, 0.0
+    for u in new_units:
+        lesson_free = lesson_done(u.text, settings)
+        passages = u.passages(settings)
+        lesson_req, lesson_cost = (0, 0.0) if lesson_free else estimate_cost(len(u.text), settings)
+        map_free = map_done(u, settings)
+        map_cost = 0.0 if map_free or not passages else estimate_source_map(passages, settings)[1]
+        requests = lesson_req + (0 if map_free or not passages else 1)
+        requests_total, cost_total = requests_total + requests, cost_total + lesson_cost + map_cost
+        rows.append({"New chapter": u.chapter.title, "Pages": f"{u.chapter.start}–{u.chapter.end}",
+                     "Characters": f"{len(u.text):,}", "Requests": requests,
+                     "Worst-case cost": f"${lesson_cost + map_cost:.3f}"})
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption(f"{len(included)} made + {len(new_units)} new = {len(included) + len(new_units)} chapter(s) in the lesson · "
+               f"new work: {requests_total} request(s), worst case ≈ **\\${cost_total:.3f}** "
+               "(a ceiling; real cost is usually lower).")
+    chosen = included + new_units
+    chosen.sort(key=lambda u: (u.chapter.start, u.chapter.end))
+    extraction = _extract_chapters(data, h, tuple((u.chapter.start, u.chapter.end) for u in chosen))
+    extraction.text = "\n\n\n".join(f"{u.chapter.title}\n\n{u.text}" for u in chosen)
+    extraction.char_count = len(extraction.text)  # titles are for orientation only; the cached copy has none
+    return extraction, chosen, (requests_total, cost_total)
 
 
 # ---------------- sidebar ----------------
@@ -94,7 +239,12 @@ if uploaded is None:
 
 data = uploaded.getvalue()
 try:
-    extraction = extract_text(data, settings.max_file_mb, settings.max_pages)
+    book = _detect_book(data, hashlib.sha1(data).hexdigest()[:10])
+    book_units, book_est = None, (0, 0.0)  # book mode: one BookUnit per chapter, each generated and cached alone
+    if book:
+        extraction, book_units, book_est = book_picker(data, book)
+    else:
+        extraction = extract_text(data, settings.max_file_mb, settings.max_pages)
 except PDFExtractionError as exc:
     ss.file_hash, ss.extraction = None, None
     reset_lesson_state()
@@ -107,13 +257,16 @@ if ss.file_hash != extraction.file_hash:  # a different PDF: forget the previous
     reset_lesson_state()
     reset_source_map_state()
 
-st.success(f"Read {extraction.page_count} page(s), {extraction.char_count:,} characters - extracted locally.")
+of_total = f" of {len(extraction.pages)}" if len(extraction.pages) != extraction.page_count else ""
+st.success(f"Read {extraction.page_count}{of_total} page(s), {extraction.char_count:,} characters - extracted locally.")
 for w in extraction.warnings:
     st.warning(w)
 with st.expander("Check the extracted text (this is exactly what Claude will receive)"):
     st.caption(
         "PDFs store text without real paragraphs or headings, so line breaks can look odd. "
         "What matters: is the text readable? If it is empty or garbled, the lesson will be poor."
+        + (" Chapter titles here are for orientation only: Claude receives each chapter's pages separately."
+           if book_units else "")
     )
     st.text_area("Extracted text", extraction.text, height=300, disabled=True, label_visibility="collapsed")
 
@@ -213,7 +366,7 @@ def _source_map_view(smap: SourceMap, pages_text) -> None:
 
 # ---------------- generate: lesson + Source Map, two requests at the same time ----------------
 passages, sm_notes = build_passages(extraction.pages, settings.max_total_chars)
-if ss.source_map is None and not ss.sm_cache_checked:  # a saved map loads for free, without an API key
+if ss.source_map is None and not ss.sm_cache_checked and book_units is None:  # a saved map loads for free, without an API key
     ss.sm_cache_checked = True
     try:
         ss.source_map = generate_source_map(passages, settings, cache_only=True)
@@ -221,7 +374,7 @@ if ss.source_map is None and not ss.sm_cache_checked:  # a saved map loads for f
         pass
 
 text_to_send = extraction.text
-too_long = extraction.char_count > settings.max_total_chars
+too_long = book_units is None and extraction.char_count > settings.max_total_chars
 if too_long:
     st.warning(
         f"The text has {extraction.char_count:,} characters; the limit is {settings.max_total_chars:,} "
@@ -232,9 +385,9 @@ if too_long:
         too_long = False
 
 plan = None
-map_requests = 1 if passages else 0
-sm_tokens, sm_cost = estimate_source_map(passages, settings) if passages else (0, 0.0)
-if not too_long:
+map_requests = 1 if passages and book_units is None else 0
+sm_tokens, sm_cost = estimate_source_map(passages, settings) if passages and book_units is None else (0, 0.0)
+if not too_long and book_units is None:
     plan = plan_generation(text_to_send, settings)
     if plan.mode == "sections":
         st.info(
@@ -242,57 +395,76 @@ if not too_long:
             f"(one mini-lesson each) plus a final overview, and the Source Map is built at the same time: "
             f"**{plan.requests + map_requests} requests** in total. "
             f"Estimated input ≈ {plan.est_input_tokens + sm_tokens:,} tokens. Worst-case cost at your configured "
-            f"prices ≈ **${plan.est_max_cost_usd + sm_cost:.3f}** (a ceiling - real cost is usually lower). "
+            f"prices ≈ **\\${plan.est_max_cost_usd + sm_cost:.3f}** (a ceiling - real cost is usually lower). "
             "Parts that were already generated are reused for free."
         )
 
 if plan is not None and plan.mode == "single":
     st.caption(
         f"Estimated before sending: lesson ≈ {plan.est_input_tokens:,} + Source Map ≈ {sm_tokens:,} input tokens "
-        f"→ at most about ${plan.est_max_cost_usd + sm_cost:.3f} (usually less)."
+        f"→ at most about \\${plan.est_max_cost_usd + sm_cost:.3f} (usually less)."
     )
-force = st.checkbox(
-    "Regenerate even if this PDF was already done (costs credits)",
-    value=False,
-    help="Normally, a PDF you already processed is loaded from a saved copy for free. Tick this only if you want a fresh result from Claude.",
-)
-total_requests = (plan.requests if plan else 1) + map_requests
-button_label = "Generate lesson & Source Map" + (f" ({total_requests} requests)" if total_requests > 1 else "")
+if book_units is None:
+    force = st.checkbox(
+        "Regenerate even if this PDF was already done (costs credits)",
+        value=False,
+        help="Normally, a PDF you already processed is loaded from a saved copy for free. Tick this only if you want a fresh result from Claude.",
+    )
+    total_requests = (plan.requests if plan else 1) + map_requests
+    button_label = "Generate lesson & Source Map" + (f" ({total_requests} requests)" if total_requests > 1 else "")
+else:  # chapters that were made stay saved: nothing in book mode re-runs them
+    force, total_requests = False, book_est[0]
+    button_label = ("Generate lesson & Source Map" + (f" ({total_requests} requests)" if total_requests > 1 else "")
+                    if total_requests else "Show lesson & Source Map (all chapters already made, free)")
 if st.button(button_label, type="primary", disabled=too_long):
     ss.error, ss.sm_error = None, None
     progress = st.progress(0, text="Sending the text to Claude…")
-    lesson_state = {"done": 0, "total": plan.requests, "message": "Starting…"}
+    lesson_state = {"done": 0, "total": plan.requests if plan else len(book_units or []), "message": "Starting…"}
 
     def on_progress(done: int, total: int, message: str) -> None:
         # runs in a worker thread: only record progress here, the main thread draws it
         lesson_state.update(done=done, total=total, message=message)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        lesson_job = pool.submit(generate, text_to_send, settings, api_key=api_key, use_cache=not force,
-                                 progress=on_progress)
-        map_job = (pool.submit(generate_source_map, passages, settings, api_key=api_key, use_cache=not force)
-                   if passages else None)
-        while not lesson_job.done() or (map_job is not None and not map_job.done()):
-            map_done = map_job is None or map_job.done()
-            finished = min(lesson_state["done"], lesson_state["total"]) + (map_requests if map_done else 0)
-            progress.progress(
-                min(100, int(100 * finished / max(total_requests, 1))),
-                text=f"Lesson: {lesson_state['message']} · Source Map: {'done' if map_done else 'working…'}",
-            )
-            time.sleep(0.25)
-
-    try:
-        ss.result = lesson_job.result()
-        ss.quiz = QuizSession(ss.result.lesson.quiz)
-        ss.attempt = 0
-    except GenerationError as exc:
-        ss.result, ss.quiz, ss.error = None, None, str(exc)
-    if map_job is not None:
+    if book_units is not None:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(generate_book, book_units, settings, api_key=api_key, progress=on_progress)
+            while not job.done():
+                progress.progress(min(100, int(100 * lesson_state["done"] / max(lesson_state["total"], 1))),
+                                  text=lesson_state["message"])
+                time.sleep(0.25)
         try:
-            ss.source_map = map_job.result()
+            ss.result, ss.source_map, ss.sm_error = job.result()
+            start_quiz(ss.result.lesson)
             ss.pop("sm_node", None)
         except GenerationError as exc:
-            ss.sm_error = str(exc)
+            ss.result, ss.quiz, ss.error = None, None, str(exc)
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lesson_job = pool.submit(generate, text_to_send, settings, api_key=api_key, use_cache=not force,
+                                     progress=on_progress)
+            map_job = (pool.submit(generate_source_map, passages, settings, api_key=api_key, use_cache=not force)
+                       if passages else None)
+            while not lesson_job.done() or (map_job is not None and not map_job.done()):
+                map_done = map_job is None or map_job.done()
+                finished = min(lesson_state["done"], lesson_state["total"]) + (map_requests if map_done else 0)
+                progress.progress(
+                    min(100, int(100 * finished / max(total_requests, 1))),
+                    text=f"Lesson: {lesson_state['message']} · Source Map: {'done' if map_done else 'working…'}",
+                )
+                time.sleep(0.25)
+
+        try:
+            ss.result = lesson_job.result()
+            start_quiz(ss.result.lesson)
+            ss.attempt = 0
+        except GenerationError as exc:
+            ss.result, ss.quiz, ss.error = None, None, str(exc)
+        if map_job is not None:
+            try:
+                ss.source_map = map_job.result()
+                ss.pop("sm_node", None)
+            except GenerationError as exc:
+                ss.sm_error = str(exc)
     progress.empty()
 
 if ss.error:
@@ -313,29 +485,34 @@ def _usage_note(name: str, res) -> str:
         return f"{name}: loaded from your saved results (no API request)"
     if res.usage:
         return (f"{name}: {res.usage.get('input_tokens', 0):,} input + {res.usage.get('output_tokens', 0):,} output tokens "
-                f"≈ ${usage_cost_usd(res.usage, settings):.4f}")
+                f"≈ \\${usage_cost_usd(res.usage, settings):.4f}")
     return ""
 
 
 notes = [n for n in (_usage_note("Lesson", result), _usage_note("Source Map", sm_result)) if n]
 if notes:
-    st.caption(" · ".join(notes) + (f". Estimated at ${settings.price_in_per_mtok:g} / ${settings.price_out_per_mtok:g} "
+    st.caption(" · ".join(notes) + (f". Estimated at \\${settings.price_in_per_mtok:g} / \\${settings.price_out_per_mtok:g} "
                                      "per million tokens; your Anthropic Console shows the exact charge."
                                      if any("tokens" in n for n in notes) else "."))
 for w in lesson.warnings if lesson else []:
-    st.caption(f"ℹ️ {w}")
+    if w.startswith("Part of the PDF is missing"):  # content was skipped: make it hard to miss
+        st.warning(w, icon="⚠️")
+    else:
+        st.caption(f"ℹ️ {w}")
 
 NO_LESSON = "The lesson isn't ready yet. Click **Generate lesson & Source Map** above."
 
 # ---------------- PDF export (built locally, only when a button is clicked - no API request) ----------------
 smap_for_export = sm_result.source_map if sm_result else None
-exportable = available_sections(lesson, smap_for_export)
+# the exported quiz has the same questions as the Quiz tab shows
+export_lesson = replace(lesson, quiz=lesson.quiz[: ss.quiz.total]) if lesson is not None and ss.quiz else lesson
+exportable = available_sections(export_lesson, smap_for_export)
 
 
 def _export_button(section, label: str, **kwargs) -> None:
     st.download_button(
         label,
-        data=lambda: build_notes_pdf(section, source_name=uploaded.name, lesson=lesson, smap=smap_for_export),
+        data=lambda: build_notes_pdf(section, source_name=uploaded.name, lesson=export_lesson, smap=smap_for_export),
         file_name=notes_filename(uploaded.name, section),
         mime="application/pdf",
         on_click="ignore",  # downloading must not rerun the app or reset the quiz
@@ -454,35 +631,74 @@ with tab_visual:
         _visual_stepper(lesson.diagram)
     _tab_export("visualise")
 
+def _quiz_controls(quiz: QuizSession) -> None:
+    """How many questions to use (free: they already exist) and, for short lessons, a button for more (one request)."""
+    total = len(lesson.quiz)
+    choices = sorted({n for n in (5, 10, 15, 20, 30, 40, 50, 60) if n < total} | {total, quiz.total})
+    if len(choices) > 1:
+        pick = st.selectbox("Questions in the quiz", choices, index=choices.index(quiz.total),
+                            format_func=lambda n: f"All {n}" if n == total else str(n), key=f"quiz_n_{total}")
+        if total > quiz.total:
+            st.caption(f"{total - quiz.total} more questions are already made, so showing them is free. "
+                       "Changing the number restarts the quiz.")
+        if pick != quiz.total:
+            start_quiz(lesson, pick)
+            st.rerun()
+    add = how_many(lesson.quiz)
+    if book_units is None and plan is not None and plan.mode == "single" and add:
+        _, est = estimate_more_quiz(text_to_send, lesson.quiz, settings, add)
+        if st.button(f"Generate {add} more questions (about \\${est:.4f})",
+                     help="Sends one request to Claude with the lesson text and the existing questions, so none is "
+                          "repeated. Saved afterwards: asking again for the same questions is free."):
+            with st.spinner("Writing more questions…"):
+                try:
+                    res = generate_more_questions(text_to_send, lesson.quiz, settings, api_key=api_key)
+                except GenerationError as exc:
+                    ss.quiz_message = ("error", str(exc))
+                else:
+                    lesson.quiz.extend(res.questions)
+                    start_quiz(lesson, len(lesson.quiz))
+                    ss.quiz_message = ("info", f"Added {len(res.questions)} questions. " + (
+                        "Loaded from your saved results (no API request)." if res.from_cache else
+                        f"Cost ≈ \\${usage_cost_usd(res.usage, settings):.4f} "
+                        f"({res.usage.get('input_tokens', 0):,} input + {res.usage.get('output_tokens', 0):,} output tokens)."))
+            st.rerun()
+    if message := ss.pop("quiz_message", None):
+        (st.error if message[0] == "error" else st.info)(message[1])
+
+
 with tab_quiz:
     quiz: QuizSession = ss.quiz
     if lesson is None or quiz is None:
         st.info(NO_LESSON)
-    elif quiz.finished:
-        st.markdown(f"## Your score: {quiz.score} / {quiz.total}")
-        st.write(quiz.verdict())
-        if st.button("Try again"):
-            quiz.reset()
-            ss.attempt += 1
-            st.rerun()
     else:
-        q = quiz.current
-        st.progress(quiz.index / quiz.total, text=f"Question {quiz.index + 1} of {quiz.total}  ·  Score: {quiz.score}")
-        st.markdown(f"**{q.question}**")
-        key = f"q_{ss.attempt}_{quiz.index}"
-        choice = st.radio("Your answer", range(len(q.options)), format_func=lambda i: q.options[i],
-                          index=None, key=key, disabled=quiz.submitted, label_visibility="collapsed")
-        if not quiz.submitted:
-            if st.button("Submit answer", disabled=choice is None):
-                quiz.submit(choice)
+        _quiz_controls(quiz)
+        quiz = ss.quiz  # the controls may have started a new quiz
+        if quiz.finished:
+            st.markdown(f"## Your score: {quiz.score} / {quiz.total}")
+            st.write(quiz.verdict())
+            if st.button("Try again"):
+                quiz.reset()
+                ss.attempt += 1
                 st.rerun()
         else:
-            if quiz.answers[quiz.index] == q.correct_index:
-                st.success("Correct!")
+            q = quiz.current
+            st.progress(quiz.index / quiz.total, text=f"Question {quiz.index + 1} of {quiz.total}  ·  Score: {quiz.score}")
+            st.markdown(f"**{q.question}**")
+            key = f"q_{ss.attempt}_{quiz.index}"
+            choice = st.radio("Your answer", range(len(q.options)), format_func=lambda i: q.options[i],
+                              index=None, key=key, disabled=quiz.submitted, label_visibility="collapsed")
+            if not quiz.submitted:
+                if st.button("Submit answer", disabled=choice is None):
+                    quiz.submit(choice)
+                    st.rerun()
             else:
-                st.error(f"Not quite. The correct answer is: {q.options[q.correct_index]}")
-            st.write(q.explanation)
-            if st.button("Next question" if quiz.index + 1 < quiz.total else "See my result"):
-                quiz.next()
-                st.rerun()
+                if quiz.answers[quiz.index] == q.correct_index:
+                    st.success("Correct!")
+                else:
+                    st.error(f"Not quite. The correct answer is: {q.options[q.correct_index]}")
+                st.write(q.explanation)
+                if st.button("Next question" if quiz.index + 1 < quiz.total else "See my result"):
+                    quiz.next()
+                    st.rerun()
     _tab_export("quiz", help="Questions first; the answer key is on a separate last page.")

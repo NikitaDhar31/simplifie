@@ -83,7 +83,8 @@ def test_long_text_makes_n_plus_one_requests_and_merges(small):
     lesson = result.lesson
     assert len(lesson.sections) == n and lesson.title == "Big lesson"
     assert len(lesson.concepts) == n and all(c.section for c in lesson.concepts)
-    assert 5 <= len(lesson.quiz) <= 10
+    assert len(lesson.quiz) == 3 * n  # every section question is kept (3 per section), none thrown away
+    assert all(q.question.endswith("Q0?") for q in lesson.quiz[:n])  # round 1 first (order: see test_more_quiz)
     assert lesson.diagram and result.usage["input_tokens"] == 1200 * (n + 1)
 
 

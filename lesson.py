@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 QUIZ_LENGTH = 5      # minimum / size of a single-request quiz
-MAX_QUIZ = 10        # cap for long (sectioned) lessons
+MAX_QUIZ = 10        # how many questions a quiz shows by default
+QUIZ_POOL_MAX = 60   # most questions a lesson keeps; the user picks how many to use
 
 
 class LessonParseError(ValueError):
@@ -181,8 +182,9 @@ def lesson_from_dict(data: Any) -> Lesson:
     if not isinstance(data, dict):
         raise LessonParseError("The reply was not a JSON object.")
     quiz = [_quiz_question(q, i) for i, q in enumerate(_list(data, "quiz", "lesson", QUIZ_LENGTH))]
-    warnings = []
-    quiz = quiz[:MAX_QUIZ]
+    raw_warnings = data.get("warnings") if isinstance(data.get("warnings"), list) else []
+    warnings = [w.strip() for w in raw_warnings if isinstance(w, str) and w.strip()]  # e.g. skipped sections
+    quiz = quiz[:QUIZ_POOL_MAX]
     diagram = _diagram(data.get("diagram"))
     if diagram is None:
         warnings.append("No step-by-step diagram could be built for this lesson.")
