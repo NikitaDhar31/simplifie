@@ -17,6 +17,9 @@ venv/
 # App data
 .cache/
 
+# Private planning documents (kept on this computer only)
+DOCS/
+
 # IDE / OS
 .vscode/
 .idea/

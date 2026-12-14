@@ -1,4 +1,4 @@
-"""Learn in Minutes - Streamlit UI.
+"""Simplifie - Streamlit UI.
 
 Streamlit re-runs this whole script on every click. That is why the lesson, the
 quiz and the extracted text live in `st.session_state`: clicking around (or
@@ -37,7 +37,7 @@ from source_map import (
     match_concept,
 )
 
-st.set_page_config(page_title="Learn in Minutes", page_icon="📘", layout="centered")
+st.set_page_config(page_title="Simplifie", page_icon="📘", layout="centered")
 settings = load_settings()
 
 
@@ -213,7 +213,7 @@ with st.sidebar:
     st.write("**API key:** " + ("✅ configured" if api_key else "❌ not set"))
     st.caption("Change these in your .env file (see README). Results are cached on disk by content.")
 
-st.title("📘 Learn in Minutes")
+st.title("📘 Simplifie")
 st.write("Upload a PDF lesson and get a summary, simple explanations, a Source Map linked to the PDF's pages, a diagram, and a quiz. Long PDFs are split into sections automatically.")
 
 if not api_key:
